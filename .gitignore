@@ -1,0 +1,29 @@
+# Credentials & Secrets (NEVER commit to GitHub)
+credentials.json
+.env
+*.secret
+*.key
+*.pem
+*token*
+
+# Logs & Runtime Artifacts
+logs/
+*.log
+
+# Byte-compiled / Python Cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Personal scratch workbooks
+Workbook1.xlsx
+~$*.xlsx
+
+# Virtual environments & IDE / OS files
+.venv/
+venv/
+ENV/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

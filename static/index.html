@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Nifty Heavyweights Combined OI Viewer (Port 8091)</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <script src="https://cdn.plot.ly/plotly-2.24.1.min.js"></script>
+</head>
+
+<body>
+    <div class="app-container">
+        <!-- Main Navigation Tabs -->
+        <nav class="main-nav-bar">
+            <div class="nav-tabs-left">
+                <button id="tab-chart-btn" class="nav-btn active" onclick="switchTab('CHART')" title="Shortcut: Press 1 or C">
+                    [1] Combined CE vs PE Chart
+                </button>
+                <button id="tab-grid-btn" class="nav-btn" onclick="switchTab('GRID')" title="Shortcut: Press 2 or G">
+                    [2] Side-by-Side Stocks Grid (1 2 / 3 4)
+                </button>
+                <button id="tab-table-btn" class="nav-btn" onclick="switchTab('TABLE')" title="Shortcut: Press 3 or T">
+                    [3] Heavyweights Breakdown &amp; Weightages
+                </button>
+            </div>
+            <div class="nav-status-right">
+                <span class="shortcut-hint-pill" title="Keyboard Shortcuts: 1/C = Combined Chart | 2/G = Grid | 3/T = Table | Z = Zoom Stock | ←/→ = Prev/Next Stock in Zoom">⌨️ Keys: 1/2/3 Tabs | Z Zoom | ←/→ Cycle Stocks</span>
+                <span id="weight-badge" class="badge-pill">Covered Weight: —%</span>
+                <span id="status-bar" class="status-indicator">Ready</span>
+            </div>
+        </nav>
+
+        <!-- Top Control Bar -->
+        <header class="top-nav">
+            <div class="left-controls">
+                <div class="controls-group">
+                    <div class="control-item">
+                        <label>Date</label>
+                        <input type="date" id="date-select">
+                    </div>
+                    <div class="control-item">
+                        <label>Expiry</label>
+                        <select id="expiry-select">
+                            <option value="">Default Expiry</option>
+                        </select>
+                    </div>
+                    <div class="control-item">
+                        <label>Nifty Basket</label>
+                        <select id="basket-select">
+                            <option value="TOP5">Top 5 (~38.4%)</option>
+                            <option value="TOP10" selected>Top 10 (~56.1%)</option>
+                            <option value="TOP15">Top 15 (~67.0%)</option>
+                            <option value="TOP20">Top 20 (~74.1%)</option>
+                            <option value="CUSTOM">Custom Selection</option>
+                        </select>
+                    </div>
+                    <div class="control-item">
+                        <label>Strike Window</label>
+                        <select id="window-select">
+                            <option value="3">Near ATM (±3 Strikes)</option>
+                            <option value="5" selected>Near ATM (±5 Strikes)</option>
+                            <option value="8">Near ATM (±8 Strikes)</option>
+                            <option value="12">Wide (±12 Strikes)</option>
+                            <option value="0">All Strikes</option>
+                        </select>
+                    </div>
+                    <div class="control-item">
+                        <label>OI Metric</label>
+                        <select id="metric-select">
+                            <option value="CHG_OI" selected>Change in OI (OI - Prev OI)</option>
+                            <option value="INTRA_OI">Intraday Change (since 09:15)</option>
+                            <option value="TOT_OI">Overall Total OI</option>
+                        </select>
+                    </div>
+                    <div class="control-item">
+                        <label>Weighting Formula</label>
+                        <select id="method-select">
+                            <option value="NORM_WEIGHT" selected>Normalized % OI × Nifty Weight</option>
+                            <option value="LOT_WEIGHT">Lots (OI/Lot) × Nifty Weight</option>
+                            <option value="VAL_WEIGHT">Notional Value (₹ Cr) × Weight</option>
+                            <option value="RAW_LOT">Unweighted Total Lots</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="v-divider"></div>
+
+                <!-- Series Plot Checkboxes -->
+                <div class="controls-group checkboxes-group">
+                    <label class="chk-label ce-color"><input type="checkbox" id="chk-show-ce" checked> Combined CE</label>
+                    <label class="chk-label pe-color"><input type="checkbox" id="chk-show-pe" checked> Combined PE</label>
+                    <label class="chk-label net-color"><input type="checkbox" id="chk-show-net"> Net Diff (PE − CE)</label>
+                    <label class="chk-label spot-color"><input type="checkbox" id="chk-show-spot" checked> Spot Price</label>
+                </div>
+
+                <div class="v-divider"></div>
+
+                <!-- Backtest Replay Toggle & Slider -->
+                <div class="control-item toggle-box">
+                    <label for="backtest-toggle">Backtest</label>
+                    <input type="checkbox" id="backtest-toggle">
+                </div>
+                <div id="slider-box" class="slider-panel-nav hidden">
+                    <span id="time-display">15:30</span>
+                    <input type="range" id="time-slider" min="0" max="0" value="0">
+                </div>
+
+                <div class="v-divider"></div>
+
+                <!-- Live Metric Cards -->
+                <div class="gex-metrics-panel">
+                    <div class="gex-metric-card">
+                        <span class="gex-metric-label">Time</span>
+                        <span class="gex-metric-value" id="card-time">—</span>
+                    </div>
+                    <div class="gex-metric-card">
+                        <span class="gex-metric-label">Combined CE</span>
+                        <span class="gex-metric-value ce-text" id="card-ce">—</span>
+                    </div>
+                    <div class="gex-metric-card">
+                        <span class="gex-metric-label">Combined PE</span>
+                        <span class="gex-metric-value pe-text" id="card-pe">—</span>
+                    </div>
+                    <div class="gex-metric-card">
+                        <span class="gex-metric-label">Net (PE − CE)</span>
+                        <span class="gex-metric-value" id="card-net">—</span>
+                    </div>
+                    <div class="gex-metric-card">
+                        <span class="gex-metric-label">Dominance</span>
+                        <span class="gex-metric-value" id="card-regime">—</span>
+                    </div>
+                    <div class="gex-metric-card">
+                        <span class="gex-metric-label">Nifty Spot</span>
+                        <span class="gex-metric-value" id="card-spot">—</span>
+                    </div>
+                </div>
+            </div>
+        </header>
+
+        <!-- TAB 1: Full-Height Interactive Plotly Chart -->
+        <main id="tab-chart-view" class="chart-area">
+            <div id="chart"></div>
+        </main>
+
+        <!-- TAB 2: Side-by-Side Stocks Grid (1 2 / 3 4 / 5 6) -->
+        <main id="tab-grid-view" class="grid-tab-area hidden">
+            <!-- Sub-Header: Heavyweight Breadth Summary Bar & Grid Controls -->
+            <div class="grid-subheader">
+                <div class="breadth-summary-box">
+                    <div class="breadth-counts">
+                        <span class="breadth-title">HEAVYWEIGHT BREADTH <span id="grid-time-badge" class="accent-text">@ —</span></span>
+                        <span id="breadth-bull-label" class="breadth-stat pe-text">PE Heavy (Bullish): —</span>
+                        <span class="breadth-sep">|</span>
+                        <span id="breadth-bear-label" class="breadth-stat ce-text">CE Heavy (Bearish): —</span>
+                        <span class="breadth-sep">|</span>
+                        <span id="breadth-neut-label" class="breadth-stat">Neutral: —</span>
+                    </div>
+                    <div class="breadth-progress-bar">
+                        <div id="breadth-bar-bull" class="breadth-fill-bull" style="width: 50%;" title="Bullish Put Writing Weight"></div>
+                        <div id="breadth-bar-neut" class="breadth-fill-neut" style="width: 0%;" title="Neutral Weight"></div>
+                        <div id="breadth-bar-bear" class="breadth-fill-bear" style="width: 50%;" title="Bearish Call Writing Weight"></div>
+                    </div>
+                </div>
+
+                <div class="grid-controls-right">
+                    <div class="control-item">
+                        <label>Sort Grid By</label>
+                        <select id="grid-sort-select">
+                            <option value="WEIGHT" selected>Nifty Weightage (Highest First)</option>
+                            <option value="BULL_DOM">Most Bullish (PE − CE Dominance)</option>
+                            <option value="BEAR_DOM">Most Bearish (CE − PE Dominance)</option>
+                            <option value="ACTIVITY">Highest Total OI Activity</option>
+                        </select>
+                    </div>
+                    <div class="control-item">
+                        <label>Display Units</label>
+                        <select id="grid-unit-select">
+                            <option value="LOTS" selected>Lots (OI ÷ Lot Size)</option>
+                            <option value="SHARES">Raw Shares (K / L / Cr)</option>
+                            <option value="SCORE">Weighted Score (%)</option>
+                        </select>
+                    </div>
+                    <div class="control-item">
+                        <label>Grid Layout</label>
+                        <div class="col-toggle-group">
+                            <button id="col-btn-2" class="col-toggle-btn active" onclick="setGridColumns(2)">2 Cols (1 2 / 3 4)</button>
+                            <button id="col-btn-3" class="col-toggle-btn" onclick="setGridColumns(3)">3 Cols (1 2 3)</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Scrollable 2-Column (or 3-Column) Stock Cards Container -->
+            <div id="stocks-grid-container" class="stocks-grid-container cols-2">
+                <!-- Populated dynamically by script.js -->
+            </div>
+        </main>
+
+        <!-- TAB 3: Heavyweights Breakdown & Custom Stock Selector -->
+        <main id="tab-table-view" class="table-area hidden">
+            <div class="table-toolbar">
+                <div class="toolbar-left">
+                    <h2>Nifty 50 Heavyweights OI Breakdown <span id="table-time-label" class="accent-text">@ —</span></h2>
+                    <p class="subtitle">Check/uncheck stocks below to test a custom basket in the Combined Chart and Side-by-Side Grid.</p>
+                </div>
+                <div class="toolbar-actions">
+                    <button class="action-btn" onclick="applyCustomSelection()">Apply Checked Stocks to Chart &amp; Grid</button>
+                    <button class="action-btn secondary" onclick="selectPresetCheckboxes(5)">Select Top 5</button>
+                    <button class="action-btn secondary" onclick="selectPresetCheckboxes(10)">Select Top 10</button>
+                    <button class="action-btn secondary" onclick="selectPresetCheckboxes(15)">Select Top 15</button>
+                </div>
+            </div>
+
+            <div class="table-scroll-container">
+                <table class="weights-table">
+                    <thead>
+                        <tr>
+                            <th>Use</th>
+                            <th>Rank</th>
+                            <th>Symbol</th>
+                            <th>Company</th>
+                            <th>Sector</th>
+                            <th>Nifty Wt %</th>
+                            <th>Basket Share %</th>
+                            <th>Lot Size</th>
+                            <th>Spot Price</th>
+                            <th>ATM &amp; Window</th>
+                            <th>Ov CE / PE (Lots)</th>
+                            <th>CE Chg (Lots)</th>
+                            <th>PE Chg (Lots)</th>
+                            <th>Net (PE − CE)</th>
+                            <th>Call / Put Wall</th>
+                            <th>Weighted CE / PE</th>
+                            <th>Stock Signal</th>
+                        </tr>
+                    </thead>
+                    <tbody id="weights-tbody">
+                        <!-- Populated dynamically by script.js -->
+                    </tbody>
+                </table>
+            </div>
+        </main>
+
+        <!-- Full-Screen Single-Stock Zoom Modal -->
+        <div id="zoom-modal" class="zoom-modal-backdrop hidden" onclick="closeZoomModal(event)">
+            <div class="zoom-modal-card" onclick="event.stopPropagation()">
+                <div id="zoom-modal-header" class="stock-card-header"></div>
+                <div id="zoom-modal-chart" class="zoom-modal-chart"></div>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/script.js"></script>
+</body>
+
+</html>

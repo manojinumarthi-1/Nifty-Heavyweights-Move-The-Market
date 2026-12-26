@@ -42,7 +42,7 @@ EXCLUDED_BASENAMES = {
     "Thumbs.db",
     ".DS_Store",
 }
-EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", "logs", ".venv", "venv"}
+EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", "logs", ".venv", "venv", ".chrome_gocharting_profile", "fut_charts"}
 
 
 def _get_logger() -> logging.Logger:

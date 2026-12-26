@@ -1,6 +1,6 @@
 """
-Batch Multi-Regime 5-Page PDF Generator (Zero-RAM-Leak Architecture)
-Start Date: 2025-08-29 -> Latest Available Date (2026-12-04+)
+Batch Multi-Regime 7-Page PDF Generator (Zero-RAM-Leak Architecture)
+Start Date: 2025-08-29 -> Latest Available Date
 
 Regime Classification Engine (exact rules from day_regime_analysis):
   1. Trend_Days/Bullish           : Range >= 160 pts, Body/Range >= 62%, Adverse Wick <= 25%, Max Pullback <= 42% (Low early -> High late)
@@ -10,19 +10,24 @@ Regime Classification Engine (exact rules from day_regime_analysis):
   5. Sideways_Days                : Tight (Range <= 165, Body <= 45%) OR Choppy (Range <= 260, Body <= 28%, PathEff <= 12%, MidCrosses >= 4)
   6. Moderate_Mixed_Days          : Remaining moderate/mixed sessions (so 100% of dates are preserved cleanly)
 
-5-Page Backtesting PDF Layout (Every intraday chart aligned 1:1 on 09:15-15:30 1-min X-axis):
+7-Page Backtesting PDF Layout:
   - PAGE 1 (Charts 1 & 2):
       1. 3-Day 1-Minute Nifty 50 Context (Yesterday -> Current Day -> Next Working Day)
       2. Current Day 1-Minute Nifty 50 Candlesticks + 45 EMA (Green) + 105 EMA (Red) + Prev Close
-  - PAGE 2 (Charts 3 & 4):
+  - PAGE 2 (Full-Page Futures Chart):
+      Nifty Futures 1-Minute OrderFlow, VWAP, EMA & Volume Chart (from GoCharting Pro capture)
+  - PAGE 3 (Charts 3 & 4):
       3. Nifty Index — CE Change in OI (Top 6 Session Strikes in Lots) + Spot overlay
       4. Nifty Index — PE Change in OI (Top 6 Session Strikes in Lots) + Spot overlay (shared strike colors)
-  - PAGE 3 (Charts 5 & 6):
+  - PAGE 4 (Full-Page Dynamic ATM IV Chart — Trimmed 09:15 to 15:00 IST):
+      NIFTY Dynamic ATM Implied Volatility Trends (Combined IV, Call IV, Put IV + Spot overlay)
+      using intelligent weekly expiry switching (Day 1-3 Current Week, Day 4+ Next Week)
+  - PAGE 5 (Charts 5 & 6):
       5. Nifty Index — ATM Basket OI (Fixed 09:15 ATM ± 3 Strikes = 7 Strikes: CE, PE, Combined CE+PE, Spot)
       6. Top 10 Nifty Heavyweight Stocks (56.1% Wt, Near-ATM ±5 Strikes) — Combined Weighted CE vs PE + Spot
-  - PAGE 4 (Stocks #1 to #6 Side-by-Side: 1 2 / 3 4 / 5 6):
+  - PAGE 6 (Stocks #1 to #6 Side-by-Side: 1 2 / 3 4 / 5 6):
       HDFCBANK, ICICIBANK, RELIANCE, INFY, BHARTIARTL, LT
-  - PAGE 5 (Stocks #7 to #10 Side-by-Side: 7 8 / 9 10 + Session & Breadth Summary):
+  - PAGE 7 (Stocks #7 to #10 Side-by-Side: 7 8 / 9 10 + Session & Breadth Summary):
       ITC, TCS, SBIN, AXISBANK
 """
 
@@ -31,10 +36,12 @@ import sys
 import gc
 import time
 import shutil
+import sqlite3
 import multiprocessing as mp
 import numpy as np
 import pandas as pd
 import duckdb
+from PIL import Image as PILImage
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -44,6 +51,7 @@ from matplotlib.collections import LineCollection, PolyCollection
 from matplotlib.backends.backend_pdf import PdfPages
 
 CE_PE_GEN_DIR = r"C:\Users\rupa\Desktop\Algo python\1\11\Oi_Viewer\CE_PE_change_in_oi_gen"
+IV_CHARTS_DIR = r"C:\Users\rupa\Desktop\Algo python\1\11\IV_charts"
 if CE_PE_GEN_DIR not in sys.path:
     sys.path.insert(0, CE_PE_GEN_DIR)
 
@@ -51,9 +59,27 @@ from db_engine import get_top_session_strikes_pivoted
 from chart_plotter import build_strike_color_map, format_oi
 from data_layer import compute_weighted_stock_oi, get_available_dates, NIFTY_WEIGHTAGES
 
+# Load IV_charts' expiry_calculator in isolation so its `config` import does not
+# collide with CE_PE_change_in_oi_gen's `config.py`.
+import importlib.util as _ilu
+_prev_cfg = sys.modules.get("config")
+_iv_cfg_spec = _ilu.spec_from_file_location("config", os.path.join(IV_CHARTS_DIR, "config.py"))
+_iv_cfg_mod = _ilu.module_from_spec(_iv_cfg_spec)
+sys.modules["config"] = _iv_cfg_mod
+_iv_cfg_spec.loader.exec_module(_iv_cfg_mod)
+if IV_CHARTS_DIR not in sys.path:
+    sys.path.append(IV_CHARTS_DIR)
+from expiry_calculator import resolve_target_expiry_for_iv
+if _prev_cfg is not None:
+    sys.modules["config"] = _prev_cfg
+else:
+    sys.modules.pop("config", None)
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ZERODHA_CSV_PATH = r"C:\Users\rupa\Desktop\Algo python\1\11\Zerodha\nifty_50_1min.csv"
 INDEX_DB_DIR = r"D:\manoj\Trading\Gamma Blast\nifty_BN_sensex_db"
+INDEX_SQLITE_DIR = r"D:\manoj\Trading\Gamma Blast\nifty_BN_sensex_sqlite"
+FUT_CHARTS_DIR = os.path.join(BASE_DIR, "fut_charts")
 OUTPUT_ROOT = os.path.join(BASE_DIR, "reports_pdf")
 
 BG_COLOR = "#070709"
@@ -305,6 +331,223 @@ def fetch_nifty_index_option_chain_safe(date_str: str) -> tuple:
         return None, None
 
 
+def _clean_iv_pct(val) -> float:
+    """Normalizes IV to percentage and filters invalid/extreme spike ticks (> 100%)."""
+    if val is None or pd.isna(val):
+        return np.nan
+    try:
+        v = float(val)
+    except (ValueError, TypeError):
+        return np.nan
+    if np.isnan(v) or v <= 0.0 or v > 500.0:
+        return np.nan
+    if v < 2.0:
+        v *= 100.0
+    # Guard against corrupted/expiry-crush IV blowups (> 100%)
+    if v > 100.0:
+        return np.nan
+    return v
+
+
+def fetch_nifty_atm_iv_for_pdf(target_date: str, end_time: str = "15:00") -> tuple:
+    """
+    Computes minute-by-minute Dynamic ATM IV for NIFTY strictly trimmed to 09:15..15:00 IST
+    using IV_charts' intelligent weekly expiry switcher (Day 1-3 Current Week, Day 4+ Next Week).
+    Returns (iv_df, expiry_info) or (None, {}).
+    """
+    # 1. Discover available expiries from DuckDB (primary) or SQLite WAL (fallback)
+    avail_exps = []
+    duck_path = None
+    for ext in (".duckdb", ".db"):
+        p = os.path.join(INDEX_DB_DIR, f"{target_date}{ext}")
+        if os.path.isfile(p):
+            duck_path = p
+            break
+
+    sqlite_path = None
+    for ext in (".sqlite", ".db"):
+        p = os.path.join(INDEX_SQLITE_DIR, f"{target_date}{ext}")
+        if os.path.isfile(p):
+            sqlite_path = p
+            break
+
+    if duck_path:
+        conn = None
+        try:
+            conn = duckdb.connect(duck_path, read_only=True)
+            rows = conn.execute(
+                "SELECT DISTINCT expiry FROM option_chain WHERE UPPER(instrument) = 'NIFTY' AND expiry IS NOT NULL AND expiry != '' ORDER BY expiry ASC"
+            ).fetchall()
+            avail_exps = [str(r[0]).strip() for r in rows if r and r[0]]
+        except Exception:
+            pass
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    if not avail_exps and sqlite_path:
+        conn = None
+        try:
+            conn = sqlite3.connect(sqlite_path, timeout=10.0)
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            df_e = pd.read_sql_query(
+                "SELECT DISTINCT expiry FROM option_chain WHERE UPPER(instrument) = 'NIFTY' AND expiry IS NOT NULL AND expiry != '' ORDER BY expiry ASC",
+                conn,
+            )
+            avail_exps = [str(x).strip() for x in df_e["expiry"].dropna().tolist() if str(x).strip()]
+        except Exception:
+            pass
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    if not avail_exps:
+        return None, {}
+
+    expiry_info = resolve_target_expiry_for_iv(target_date, avail_exps)
+    selected_exp = expiry_info.get("selected_expiry")
+    if not selected_exp:
+        return None, expiry_info
+
+    # 2. Fetch raw option chain rows for (NIFTY, selected_exp)
+    raw_df = None
+    if duck_path:
+        conn = None
+        try:
+            conn = duckdb.connect(duck_path, read_only=True)
+            col_names = {str(r[0]).lower() for r in conn.execute("DESCRIBE option_chain").fetchall()}
+            if "time" in col_names and "timestamp" in col_names:
+                time_expr = "COALESCE(CAST(time AS VARCHAR), strftime(timestamp, '%H:%M:%S'))"
+            elif "time" in col_names:
+                time_expr = "CAST(time AS VARCHAR)"
+            else:
+                time_expr = "strftime(timestamp, '%H:%M:%S')"
+            raw_df = conn.execute(
+                f"""
+                SELECT
+                    {time_expr} AS time_str,
+                    CAST(strike AS DOUBLE) AS strike,
+                    CAST(spot_price AS DOUBLE) AS spot_price,
+                    CAST(CE_iv AS DOUBLE) AS CE_iv,
+                    CAST(PE_iv AS DOUBLE) AS PE_iv
+                FROM option_chain
+                WHERE UPPER(instrument) = 'NIFTY' AND expiry = ?
+                ORDER BY time_str ASC, strike ASC
+                """,
+                [selected_exp],
+            ).df()
+        except Exception:
+            raw_df = None
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    if (raw_df is None or raw_df.empty) and sqlite_path:
+        conn = None
+        try:
+            conn = sqlite3.connect(sqlite_path, timeout=10.0)
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            raw_df = pd.read_sql_query(
+                """
+                SELECT
+                    CAST(time AS TEXT) AS time_str,
+                    CAST(strike AS REAL) AS strike,
+                    CAST(spot_price AS REAL) AS spot_price,
+                    CAST(CE_iv AS REAL) AS CE_iv,
+                    CAST(PE_iv AS REAL) AS PE_iv
+                FROM option_chain
+                WHERE UPPER(instrument) = 'NIFTY' AND expiry = ?
+                ORDER BY time_str ASC, strike ASC
+                """,
+                conn,
+                params=[selected_exp],
+            )
+        except Exception:
+            raw_df = None
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    if raw_df is None or raw_df.empty:
+        return None, expiry_info
+
+    # 3. Trim strictly to 09:15..end_time (15:00) and compute minute-by-minute Dynamic ATM IV
+    raw_df["minute"] = raw_df["time_str"].astype(str).str.strip().str.slice(0, 5)
+    raw_df = raw_df[(raw_df["minute"] >= "09:15") & (raw_df["minute"] <= end_time)].copy()
+    if raw_df.empty:
+        return None, expiry_info
+
+    raw_df["strike_int"] = raw_df["strike"].round().astype(int)
+    raw_df = raw_df.drop_duplicates(subset=["minute", "strike_int"], keep="last")
+
+    # Spot series per minute
+    spot_series = (
+        raw_df.assign(spot_clean=raw_df["spot_price"].where(raw_df["spot_price"] > 0, np.nan))
+        .groupby("minute")["spot_clean"]
+        .last()
+        .ffill()
+        .bfill()
+    )
+    if spot_series.dropna().empty:
+        return None, expiry_info
+
+    minutes = sorted(spot_series.index.tolist())
+    raw_df["ce_iv_clean"] = raw_df["CE_iv"].map(_clean_iv_pct)
+    raw_df["pe_iv_clean"] = raw_df["PE_iv"].map(_clean_iv_pct)
+
+    piv_ce = raw_df.pivot(index="minute", columns="strike_int", values="ce_iv_clean").reindex(minutes).ffill()
+    piv_pe = raw_df.pivot(index="minute", columns="strike_int", values="pe_iv_clean").reindex(minutes).ffill()
+
+    rows_out = []
+    for m in minutes:
+        sp = float(spot_series.loc[m])
+        if np.isnan(sp) or sp <= 0:
+            continue
+        atm = int(round(sp / 50.0) * 50)
+        ce_v = float(piv_ce.loc[m, atm]) if (atm in piv_ce.columns and pd.notna(piv_ce.loc[m, atm])) else np.nan
+        pe_v = float(piv_pe.loc[m, atm]) if (atm in piv_pe.columns and pd.notna(piv_pe.loc[m, atm])) else np.nan
+        if pd.notna(ce_v) and pd.notna(pe_v):
+            comb_v = (ce_v + pe_v) / 2.0
+        elif pd.notna(ce_v):
+            comb_v = ce_v
+        elif pd.notna(pe_v):
+            comb_v = pe_v
+        else:
+            comb_v = np.nan
+        rows_out.append({
+            "time": m,
+            "spot_price": sp,
+            "atm_strike": atm,
+            "ce_iv": ce_v,
+            "pe_iv": pe_v,
+            "combined_iv": comb_v,
+        })
+
+    if not rows_out:
+        return None, expiry_info
+
+    iv_df = pd.DataFrame(rows_out)
+    iv_df[["ce_iv", "pe_iv", "combined_iv"]] = iv_df[["ce_iv", "pe_iv", "combined_iv"]].ffill().bfill()
+    if iv_df["combined_iv"].dropna().empty:
+        return None, expiry_info
+
+    return iv_df, expiry_info
+
+
 def compute_nifty_atm_basket_oi(raw_nifty_min: pd.DataFrame, full_day_times: list, range_count: int = 3) -> dict:
     """
     Replicates CE_PE_strike_Viewer's ATM Basket OI (Fixed 09:15 ATM ± 3 strikes = 7 strikes):
@@ -523,7 +766,7 @@ def render_single_day_pdf_task(task: dict) -> tuple[bool, str, str]:
         figs.append(fig1)
         gs1 = gridspec.GridSpec(2, 1, height_ratios=[1.0, 1.15], hspace=0.20, left=0.05, right=0.96, top=0.90, bottom=0.055)
         fig1.suptitle(
-            f"{banner_prefix}  |  PAGE 1/5: NIFTY 50 PRICE STRUCTURE\n"
+            f"{banner_prefix}  |  PAGE 1/7: NIFTY 50 PRICE STRUCTURE\n"
             f"Open: {gap_type} {gap_pts:+.1f} pts ({gap_pct:+.2f}%)  |  Range: {today_range:.1f} pts ({today_range_pct:.2f}%)  |  Net: {today_net:+.1f} pts ({today_net_pct:+.2f}%)",
             color="#ffffff", fontsize=13.5, fontweight="bold", y=0.968
         )
@@ -596,13 +839,59 @@ def render_single_day_pdf_task(task: dict) -> tuple[bool, str, str]:
         ax2.legend(loc="upper left", ncol=4, frameon=True, facecolor="#0e0f14", edgecolor="#334155", fontsize=9, labelcolor="#cbd5e1")
 
         # =====================================================================
-        # PAGE 2: CHARTS 3 & 4 (Nifty Index CE Top-6 Strikes & PE Top-6 Strikes)
+        # PAGE 2: FULL 1-MINUTE NIFTY FUTURES CHART (GoCharting Pro Capture)
+        # =====================================================================
+        fig_fut = plt.figure(figsize=(22, 14), facecolor=BG_COLOR)
+        figs.append(fig_fut)
+        fig_fut.suptitle(
+            f"{banner_prefix}  |  PAGE 2/7: NIFTY FUTURES — 1-MINUTE ORDERFLOW, VWAP & VOLUME CHART\n"
+            f"Full Session View (Prev Afternoon -> Current Day 09:15–15:30 IST)  |  Source: GoCharting Pro",
+            color="#ffffff", fontsize=13.5, fontweight="bold", y=0.972
+        )
+        ax_fut = fig_fut.add_axes([0.015, 0.02, 0.97, 0.895])
+        ax_fut.set_facecolor(BG_COLOR)
+        ax_fut.set_xticks([])
+        ax_fut.set_yticks([])
+        for sp in ax_fut.spines.values():
+            sp.set_color("#2e3446")
+            sp.set_linewidth(1.0)
+
+        fut_png_path = os.path.join(FUT_CHARTS_DIR, f"{target_date}_NIFTY_FUT_1m.png")
+        if os.path.isfile(fut_png_path):
+            with PILImage.open(fut_png_path) as pil_im:
+                w_img, h_img = pil_im.size
+                # Crop outer GoCharting toolbars (left drawing bar, right icon rail, bottom Publish/Save bar)
+                # while keeping the top contract header (NIFTY26DECFUT 1m), price axis, and time axis intact
+                crop_box = (
+                    int(w_img * 0.021),
+                    0,
+                    int(w_img * 0.979),
+                    int(h_img * 0.972),
+                )
+                cropped_im = pil_im.crop(crop_box)
+                fut_arr = np.asarray(cropped_im)
+                cropped_im.close()
+            ax_fut.imshow(fut_arr, aspect="auto", interpolation="bilinear")
+            del fut_arr
+        else:
+            ax_fut.text(
+                0.5, 0.5,
+                f"Nifty Futures 1-Min Chart Not Yet Captured for {target_date}\n\n"
+                f"Expected file: fut_charts/{target_date}_NIFTY_FUT_1m.png\n"
+                f"Run: python gocharting_fut_capture.py --date {target_date}",
+                transform=ax_fut.transAxes,
+                color="#94a3b8", fontsize=14, ha="center", va="center", family="monospace",
+                bbox=dict(boxstyle="round,pad=0.8", facecolor="#14161f", edgecolor="#334155"),
+            )
+
+        # =====================================================================
+        # PAGE 3: CHARTS 3 & 4 (Nifty Index CE Top-6 Strikes & PE Top-6 Strikes)
         # =====================================================================
         fig2 = plt.figure(figsize=(22, 14), facecolor=BG_COLOR)
         figs.append(fig2)
         gs2 = gridspec.GridSpec(2, 1, height_ratios=[1.0, 1.0], hspace=0.20, left=0.05, right=0.95, top=0.90, bottom=0.055)
         fig2.suptitle(
-            f"{banner_prefix}  |  PAGE 2/5: NIFTY INDEX STRIKE TRENDS (TOP 6 CE & PE CHANGE IN OI)\n"
+            f"{banner_prefix}  |  PAGE 3/7: NIFTY INDEX STRIKE TRENDS (TOP 6 CE & PE CHANGE IN OI)\n"
             f"Expiry: {expiry_str or 'Nearest'}  |  Unified Strike Color Map across Call (Top) & Put (Bottom)",
             color="#ffffff", fontsize=13.5, fontweight="bold", y=0.968
         )
@@ -652,13 +941,132 @@ def render_single_day_pdf_task(task: dict) -> tuple[bool, str, str]:
         ax4.set_xlabel("Intraday 1-Minute Timeline (09:15 to 15:30 IST)", color="#cbd5e1", fontsize=10, labelpad=6)
 
         # =====================================================================
-        # PAGE 3: CHARTS 5 & 6 (Nifty ATM Basket OI vs Top 10 Heavyweight Stocks OI)
+        # PAGE 4: FULL-PAGE NIFTY DYNAMIC ATM IV TRENDS (09:15 to 15:00 IST)
+        # =====================================================================
+        iv_df, iv_exp_info = fetch_nifty_atm_iv_for_pdf(target_date, end_time="15:00")
+        fig_iv = plt.figure(figsize=(22, 14), facecolor=BG_COLOR)
+        figs.append(fig_iv)
+        gs_iv = gridspec.GridSpec(1, 1, left=0.055, right=0.945, top=0.875, bottom=0.095)
+        ax_iv = fig_iv.add_subplot(gs_iv[0, 0])
+        ax_iv.set_facecolor(PANEL_BG)
+        ax_iv.grid(True, color=GRID_COLOR, linestyle="--", linewidth=0.65, alpha=0.85)
+        for sp in ax_iv.spines.values():
+            sp.set_color("#2e3446")
+            sp.set_linewidth(0.9)
+
+        if iv_df is not None and not iv_df.empty:
+            iv_times = iv_df["time"].values
+            iv_x = np.arange(len(iv_times))
+            iv_spot = iv_df["spot_price"].values
+            iv_comb = iv_df["combined_iv"].values
+            iv_ce = iv_df["ce_iv"].values
+            iv_pe = iv_df["pe_iv"].values
+            iv_atm = iv_df["atm_strike"].values
+
+            l_comb = ax_iv.plot(iv_x, iv_comb, color="#a855f7", linewidth=2.6, label="Combined ATM IV ((CE+PE)/2)", zorder=4)
+            l_ce = ax_iv.plot(iv_x, iv_ce, color="#3b82f6", linewidth=1.7, alpha=0.90, label="ATM Call IV (CE)", zorder=3)
+            l_pe = ax_iv.plot(iv_x, iv_pe, color="#f59e0b", linewidth=1.7, alpha=0.90, label="ATM Put IV (PE)", zorder=3)
+
+            ax_iv.set_ylabel("Implied Volatility (%)", color="#a855f7", fontsize=11.5, fontweight="bold", labelpad=10)
+            ax_iv.yaxis.set_major_formatter(ticker.FormatStrFormatter("%.2f%%"))
+            ax_iv.tick_params(axis="x", colors="#cbd5e1", labelsize=9.5)
+            ax_iv.tick_params(axis="y", colors="#e2e8f0", labelsize=9.5)
+            ax_iv.set_xlabel("Intraday 1-Minute Timeline (09:15 to 15:00 IST — Trimmed to Prevent EOD Expiry IV Spikes)", color="#cbd5e1", fontsize=10.5, labelpad=10)
+
+            all_iv_vals = np.concatenate([
+                iv_comb[~np.isnan(iv_comb)],
+                iv_ce[~np.isnan(iv_ce)],
+                iv_pe[~np.isnan(iv_pe)],
+            ])
+            if len(all_iv_vals) > 0:
+                iv_min, iv_max = float(np.min(all_iv_vals)), float(np.max(all_iv_vals))
+                iv_pad = max((iv_max - iv_min) * 0.12, 0.5)
+                ax_iv.set_ylim(max(0.0, iv_min - iv_pad), iv_max + iv_pad)
+
+            n_iv = len(iv_times)
+            iv_step = max(1, n_iv // 14)
+            iv_tick_idx = list(range(0, n_iv, iv_step))
+            if (n_iv - 1) not in iv_tick_idx and n_iv > 1:
+                if (n_iv - 1) - iv_tick_idx[-1] >= iv_step // 2:
+                    iv_tick_idx.append(n_iv - 1)
+            ax_iv.set_xticks(iv_tick_idx)
+            ax_iv.set_xticklabels([iv_times[i] for i in iv_tick_idx])
+            ax_iv.set_xlim(-2, n_iv + 2)
+
+            ax_iv_r = ax_iv.twinx()
+            l_spot = ax_iv_r.plot(iv_x, iv_spot, color="#ffffff", linewidth=1.9, alpha=0.82, label="Nifty Spot Price", zorder=5)
+            ax_iv_r.set_ylabel("NIFTY Spot Price", color="#ffffff", fontsize=11.5, fontweight="bold", labelpad=12)
+            ax_iv_r.tick_params(axis="y", colors="#ffffff", labelsize=9.5)
+            ax_iv_r.yaxis.set_major_formatter(ticker.FormatStrFormatter("%.2f"))
+            for sp in ax_iv_r.spines.values():
+                sp.set_color("#2e3446")
+
+            valid_sp = iv_spot[~np.isnan(iv_spot)]
+            if len(valid_sp) > 0:
+                s_min, s_max = float(np.min(valid_sp)), float(np.max(valid_sp))
+                s_pad = max((s_max - s_min) * 0.12, 20.0)
+                ax_iv_r.set_ylim(s_min - s_pad, s_max + s_pad)
+
+            last_t = iv_times[-1]
+            last_sp = float(iv_spot[-1])
+            last_atm_k = int(iv_atm[-1])
+            last_c_iv = float(iv_comb[-1]) if not np.isnan(iv_comb[-1]) else 0.0
+            last_ce_iv = float(iv_ce[-1]) if not np.isnan(iv_ce[-1]) else 0.0
+            last_pe_iv = float(iv_pe[-1]) if not np.isnan(iv_pe[-1]) else 0.0
+            last_skew = last_pe_iv - last_ce_iv
+            open_c_iv = float(iv_comb[0]) if not np.isnan(iv_comb[0]) else last_c_iv
+            high_c_iv = float(np.nanmax(iv_comb))
+            low_c_iv = float(np.nanmin(iv_comb))
+
+            sel_exp = iv_exp_info.get("selected_expiry", "N/A")
+            exp_lbl = iv_exp_info.get("expiry_type_label", "Active Expiry")
+            d_num = iv_exp_info.get("day_number", "?")
+            tot_d = iv_exp_info.get("total_trading_days", "?")
+
+            fig_iv.suptitle(
+                f"{banner_prefix}  |  PAGE 4/7: NIFTY DYNAMIC ATM IMPLIED VOLATILITY (IV) TRENDS (09:15–15:00 IST)\n"
+                f"Active IV Expiry: {sel_exp} ({exp_lbl} • Cycle Day {d_num}/{tot_d})",
+                color="#ffffff", fontsize=13.5, fontweight="bold", y=0.968
+            )
+            ax_iv.set_title(
+                f"As of {last_t}  ▸  Spot: {last_sp:,.2f}  |  ATM Strike: {last_atm_k}  |  "
+                f"Combined IV: {last_c_iv:.2f}% (O: {open_c_iv:.2f}%  H: {high_c_iv:.2f}%  L: {low_c_iv:.2f}%)  |  "
+                f"Call IV: {last_ce_iv:.2f}%  |  Put IV: {last_pe_iv:.2f}%  |  Skew (PE−CE): {last_skew:+.2f}%",
+                color="#e2e8f0", fontsize=10.8, pad=12, loc="center",
+                bbox=dict(boxstyle="round,pad=0.4", facecolor="#14161f", edgecolor="#334155", linewidth=1.0),
+            )
+
+            all_iv_lines = l_comb + l_ce + l_pe + l_spot
+            all_iv_labels = [
+                f"Combined ATM IV ({last_c_iv:.2f}%)",
+                f"ATM Call IV ({last_ce_iv:.2f}%)",
+                f"ATM Put IV ({last_pe_iv:.2f}%)",
+                f"Nifty Spot ({last_sp:,.2f})",
+            ]
+            ax_iv.legend(
+                all_iv_lines, all_iv_labels,
+                loc="upper left", bbox_to_anchor=(0.0, -0.075),
+                ncol=4, frameon=False, fontsize=10, labelcolor="#e2e8f0",
+            )
+            del iv_df
+        else:
+            fig_iv.suptitle(
+                f"{banner_prefix}  |  PAGE 4/7: NIFTY DYNAMIC ATM IMPLIED VOLATILITY (IV) TRENDS (09:15–15:00 IST)",
+                color="#ffffff", fontsize=13.5, fontweight="bold", y=0.968
+            )
+            ax_iv.text(
+                0.5, 0.5, f"No Valid NIFTY ATM IV Data Available for {target_date}",
+                transform=ax_iv.transAxes, color="#94a3b8", fontsize=14, ha="center", va="center", family="monospace",
+            )
+
+        # =====================================================================
+        # PAGE 5: CHARTS 5 & 6 (Nifty ATM Basket OI vs Top 10 Heavyweight Stocks OI)
         # =====================================================================
         fig3 = plt.figure(figsize=(22, 14), facecolor=BG_COLOR)
         figs.append(fig3)
         gs3 = gridspec.GridSpec(2, 1, height_ratios=[1.0, 1.0], hspace=0.20, left=0.05, right=0.95, top=0.90, bottom=0.055)
         fig3.suptitle(
-            f"{banner_prefix}  |  PAGE 3/5: INDEX ATM BASKET OI  vs.  TOP 10 HEAVYWEIGHT STOCKS COMBINED OI\n"
+            f"{banner_prefix}  |  PAGE 5/7: INDEX ATM BASKET OI  vs.  TOP 10 HEAVYWEIGHT STOCKS COMBINED OI\n"
             f"Aligned 1:1 on 09:15–15:30 X-Axis to Spot Confirmation & Index-vs-Stocks Divergence",
             color="#ffffff", fontsize=13.5, fontweight="bold", y=0.968
         )
@@ -748,7 +1156,7 @@ def render_single_day_pdf_task(task: dict) -> tuple[bool, str, str]:
         figs.append(fig4)
         gs4 = gridspec.GridSpec(3, 2, hspace=0.36, wspace=0.15, left=0.05, right=0.95, top=0.905, bottom=0.045)
         fig4.suptitle(
-            f"{banner_prefix}  |  PAGE 4/5: TOP 10 HEAVYWEIGHT STOCKS — RANKS #1 TO #6 (Near-ATM ±5 Strikes)",
+            f"{banner_prefix}  |  PAGE 6/7: TOP 10 HEAVYWEIGHT STOCKS — RANKS #1 TO #6 (Near-ATM ±5 Strikes)",
             color="#ffffff", fontsize=13.5, fontweight="bold", y=0.968
         )
         if all_sorted_stocks:
@@ -764,7 +1172,7 @@ def render_single_day_pdf_task(task: dict) -> tuple[bool, str, str]:
         figs.append(fig5)
         gs5 = gridspec.GridSpec(3, 2, height_ratios=[1.0, 1.0, 0.42], hspace=0.36, wspace=0.15, left=0.05, right=0.95, top=0.905, bottom=0.045)
         fig5.suptitle(
-            f"{banner_prefix}  |  PAGE 5/5: TOP 10 HEAVYWEIGHT STOCKS — RANKS #7 TO #10 & SESSION BREADTH SUMMARY",
+            f"{banner_prefix}  |  PAGE 7/7: TOP 10 HEAVYWEIGHT STOCKS — RANKS #7 TO #10 & SESSION BREADTH SUMMARY",
             color="#ffffff", fontsize=13.5, fontweight="bold", y=0.968
         )
         if len(all_sorted_stocks) > 6:
@@ -940,7 +1348,7 @@ def run_batch_generation(start_date: str = "2025-08-29", workers: int = 6, clean
 
     total_time = time.time() - t0
     print("=" * 70)
-    print(f"COMPLETED ALL {ok_count}/{len(tasks)} 5-PAGE PDFs in {total_time:.1f}s!")
+    print(f"COMPLETED ALL {ok_count}/{len(tasks)} 7-PAGE PDFs in {total_time:.1f}s!")
     print(f"Output Root: {OUTPUT_ROOT}")
     print(f"Master Index CSV: {summary_csv}")
     if fail_list:
@@ -950,7 +1358,7 @@ def run_batch_generation(start_date: str = "2025-08-29", workers: int = 6, clean
     try:
         from git_sync import sync_pending_to_github
         sync_res = sync_pending_to_github(
-            commit_message=f"Batch PDF generation ({ok_count} 5-page PDFs from {start_date})",
+            commit_message=f"Batch PDF generation ({ok_count} 7-page PDFs with Futures & IV from {start_date})",
             push_remote=True,
         )
         print(f"[GitHub Sync] {sync_res.get('message')} (synced: {sync_res.get('synced_count')}, queued: {sync_res.get('queued_count')})")

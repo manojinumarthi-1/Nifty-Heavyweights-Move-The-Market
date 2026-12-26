@@ -36,9 +36,9 @@ During intraday sessions, Nifty Index options alone can sometimes show **trap mo
 
 ---
 
-## How to Read Every 5-Page PDF Report (`reports_pdf/`)
+## How to Read Every 7-Page PDF Report (`reports_pdf/`)
 
-Every trading day is compiled into a **high-resolution, dark-themed 5-Page PDF** where all intraday panels share an exact **`09:15–15:30 IST` 1-minute X-axis** with 15-minute vertical gridlines:
+Every trading day is compiled into a **high-resolution, dark-themed 7-Page PDF** where all intraday panels align cleanly across the session:
 
 ### Page 1 — Nifty 50 Price Structure (Charts 1 & 2)
 * **Chart 1 (Top): 3-Day 1-Minute Context (`Yesterday ➔ Current Day ➔ Next Working Day`)**
@@ -49,14 +49,23 @@ Every trading day is compiled into a **high-resolution, dark-themed 5-Page PDF**
   * **Red Line**: `105 EMA (1m)` (trend filter).
   * **Amber Dashed Line**: Previous Day's Close.
 
-### Page 2 — Nifty Index Strike-Level Battlefield (Charts 3 & 4)
+### Page 2 — Nifty Futures 1-Minute OrderFlow, VWAP & Volume Chart
+* Full-page **1-Minute Nifty Futures chart** captured from **GoCharting Pro** (automatically switching to the active monthly Futures contract for every historical & live date).
+* Shows **Previous Afternoon (`~14:30–15:30`) ➔ Full Current Day (`09:15–15:30 IST`)** with VWAP, EMAs, OrderFlow absorption/imbalance markers, and 1-minute Futures volume bars.
+
+### Page 3 — Nifty Index Strike-Level Battlefield (Charts 3 & 4)
 * **Chart 3 (Top): Nifty Index — CE Change in OI (Top 6 Session Strikes in Lots)**
   * Plots the 6 most active Call strikes of the day (ranked by 95th percentile of `|Change in OI|`). Rising Call OI generally represents **Call Writing (Overhead Resistance)**; falling Call OI represents **Call Unwinding (Short Covering)**.
 * **Chart 4 (Bottom): Nifty Index — PE Change in OI (Top 6 Session Strikes in Lots)**
   * Plots the 6 most active Put strikes using the **exact same color for shared strikes** as Chart 3. Rising Put OI represents **Put Writing (Support)**; falling Put OI represents **Put Unwinding**.
   * White dotted line on the right Y-axis is **Nifty Spot Price**.
 
-### Page 3 — Index ATM Basket OI vs. Top 10 Heavyweight Stocks Combined OI (Charts 5 & 6)
+### Page 4 — NIFTY Dynamic ATM Implied Volatility (IV) Trends (`09:15–15:00 IST`)
+* Full-page **minute-by-minute Dynamic ATM IV chart** tracking the rolling ATM strike (`round(Spot / 50) * 50`) using intelligent weekly expiry switching (**Days 1–3**: Current Week Expiry; **Day 4+ / Expiry**: Next Week Expiry).
+* **Trimmed strictly to `09:15–15:00 IST`** across all PDFs so late-session expiry IV blowups (100%–200%) never squash the Y-axis.
+* **Purple Line**: Combined ATM IV `(CE + PE) / 2` | **Blue Line**: ATM Call IV | **Orange Line**: ATM Put IV | **White Line**: Nifty Spot Price (Right Y-Axis), plus a top metrics banner with `O / H / L / C` Combined IV and `Skew (PE − CE)`.
+
+### Page 5 — Index ATM Basket OI vs. Top 10 Heavyweight Stocks Combined OI (Charts 5 & 6)
 * **Chart 5 (Top): Nifty Index — ATM Basket OI (`09:15 Fixed ATM ± 3 Strikes = 7 Strikes`)**
   * **Green Solid Line**: Sum of CE Change in OI (Lots) across the 7 near-ATM strikes.
   * **Red Solid Line**: Sum of PE Change in OI (Lots) across the 7 near-ATM strikes.
@@ -66,11 +75,11 @@ Every trading day is compiled into a **high-resolution, dark-themed 5-Page PDF**
   * Aggregates each heavyweight stock's Near-ATM (`±5 strikes`) CE and PE Change in OI, normalized by each stock's baseline option pool and weighted by its **Nifty 50 weightage %** (so high-priced stocks like `LT` and low-priced stocks like `ITC` contribute proportionally to their true index impact).
   * **Green Solid Line**: Combined Weighted Stock CE Change (%).
   * **Red Solid Line**: Combined Weighted Stock PE Change (%).
-  * **How to use Page 3**: Scan straight down from Chart 5 to Chart 6 at any minute `t` to see whether **Index Writers** and **Heavyweight Stock Players** agree or diverge!
+  * **How to use Page 5**: Scan straight down from Chart 5 to Chart 6 at any minute `t` to see whether **Index Writers** and **Heavyweight Stock Players** agree or diverge!
 
-### Page 4 & Page 5 — Individual Top 10 Heavyweight Stocks (`1 2 / 3 4 / 5 6` & `7 8 / 9 10`)
-* **Page 4**: Stocks **#1 to #6** (`HDFCBANK`, `ICICIBANK`, `RELIANCE`, `INFY`, `BHARTIARTL`, `LT`).
-* **Page 5**: Stocks **#7 to #10** (`ITC`, `TCS`, `SBIN`, `AXISBANK`) + **Session Diagnostics & Heavyweight Breadth Summary Box**.
+### Page 6 & Page 7 — Individual Top 10 Heavyweight Stocks (`1 2 / 3 4 / 5 6` & `7 8 / 9 10`)
+* **Page 6**: Stocks **#1 to #6** (`HDFCBANK`, `ICICIBANK`, `RELIANCE`, `INFY`, `BHARTIARTL`, `LT`).
+* **Page 7**: Stocks **#7 to #10** (`ITC`, `TCS`, `SBIN`, `AXISBANK`) + **Session Diagnostics & Heavyweight Breadth Summary Box**.
 * **Above Every Stock Chart (2-Row Header)**:
   * `#Rank`, `Symbol`, `Nifty Wt %`, `Lot Size`, `Close Spot (% Chg from Open)`, `#1 Call Wall (C:)` & `#1 Put Wall (P:)`.
   * `Ov OI` (Overall CE / PE Lots + PCR) and `Chg OI` (Intraday CE / PE Change in Lots).

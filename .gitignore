@@ -5,10 +5,12 @@ credentials.json
 *.key
 *.pem
 *token*
+.chrome_gocharting_profile/
 
 # Logs & Runtime Artifacts
 logs/
 *.log
+fut_charts/
 
 # Byte-compiled / Python Cache
 __pycache__/

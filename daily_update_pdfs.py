@@ -1,5 +1,5 @@
 """
-Daily Incremental 5-Page PDF Updater (Zero-RAM-Leak)
+Daily Incremental 7-Page PDF Updater (Zero-RAM-Leak)
 ----------------------------------------------------
 Run after market close (e.g. >= 15:55 IST) via `run_daily_pdf_update.bat` or Windows Task Scheduler.
 
@@ -111,7 +111,7 @@ def sync_zerodha_1min_csv() -> bool:
 def run_daily_incremental_update(start_date: str = "2025-08-29"):
     t0 = time.time()
     logger.info("=" * 70)
-    logger.info("STARTING DAILY INCREMENTAL 5-PAGE PDF UPDATE")
+    logger.info("STARTING DAILY INCREMENTAL 7-PAGE PDF UPDATE")
     logger.info("=" * 70)
 
     # 1. Sync Zerodha 1-minute candles

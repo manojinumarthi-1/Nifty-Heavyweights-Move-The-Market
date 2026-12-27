@@ -64,6 +64,7 @@ REGIME_FOLDERS["all"] = (
 
 XPATHS = {
     "trading_widget_btn": '//*[@id="trading-widget-btn"]',
+    "right_rail_expand_svg": '//*[local-name()="g" and @transform="translate(0.5, 0.5)" and ./*[local-name()="path" and @d="M6 10.5 l-2 4 2 4"]]',
     "expired_fno_tab": '//*[@id="expiredfno-icontab"]',
     "spot_search_input": '//input[@placeholder="Search Underlying"]',
     "search_result_nifty50": '//*[@id="left-panel-content"]//*[@id="search-results"]/div/div[1]/div/div[1]',
@@ -134,8 +135,32 @@ def open_expired_contracts_panel(driver, wait):
     close_go_to_date_modal_if_open(driver)
     exp_tabs = driver.find_elements(By.XPATH, XPATHS["expired_fno_tab"])
     if not exp_tabs or not exp_tabs[0].is_displayed():
-        wait.until(EC.element_to_be_clickable((By.XPATH, XPATHS["trading_widget_btn"]))).click()
-        time.sleep(0.8)
+        # First try clicking the collapsed right-edge side-panel toggle handle (<g><rect 10x29><path M6 10.5...>)
+        handles = driver.find_elements(By.XPATH, XPATHS["right_rail_expand_svg"])
+        if handles:
+            try:
+                ActionChains(driver).move_to_element(handles[0]).click().perform()
+                print("[UI] Clicked right-side panel expand handle.", flush=True)
+            except Exception:
+                driver.execute_script(
+                    """
+                    const g = arguments[0];
+                    const target = g.closest('button, div, svg') || g;
+                    target.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+                    """,
+                    handles[0],
+                )
+                print("[UI] Clicked right-side panel expand handle (JS fallback).", flush=True)
+            time.sleep(1.0)
+
+        # Secondary fallback if expired_fno_tab is still hidden
+        exp_tabs = driver.find_elements(By.XPATH, XPATHS["expired_fno_tab"])
+        if not exp_tabs or not exp_tabs[0].is_displayed():
+            tw = driver.find_elements(By.XPATH, XPATHS["trading_widget_btn"])
+            if tw and tw[0].is_displayed():
+                tw[0].click()
+                time.sleep(0.8)
+
     wait.until(EC.element_to_be_clickable((By.XPATH, XPATHS["expired_fno_tab"]))).click()
     time.sleep(1.0)
 

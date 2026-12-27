@@ -1,24 +1,28 @@
 """
 GoCharting Pro — Automated 1-Minute Nifty Futures Chart Capturer (Selenium CDP)
 ===============================================================================
-Attaches to an already-open Chrome window launched via `open_chrome_gocharting.bat`
-(port 9222, logged into GoCharting Pro with your default 1-min template).
+Attaches to Chrome (port 9222, saved GoCharting Pro profile `.chrome_gocharting_profile`),
+waits for your `[y/n]` confirmation after you open the right-side panel once, then
+automatically captures all requested 1-minute Nifty Futures charts into:
 
-Saves reusable, chronologically named screenshots into:
     fut_charts/YYYY-MM-DD_NIFTY_FUT_1m.png
 
+Optionally (`--rebuild-pdfs`), immediately re-renders ONLY the newly captured dates'
+7-page PDFs with their embedded Page 2 Futures charts and pushes them to GitHub!
+
 Usage examples:
-    python gocharting_fut_capture.py --regime trend
-    python gocharting_fut_capture.py --regime reversals
-    python gocharting_fut_capture.py --regime sideways
-    python gocharting_fut_capture.py --regime mixed
-    python gocharting_fut_capture.py --regime all
-    python gocharting_fut_capture.py --date 2026-12-11
-    python gocharting_fut_capture.py --regime trend --force
+    python gocharting_fut_capture.py --list-missing
+    python gocharting_fut_capture.py --regime missing --auto-launch-chrome --rebuild-pdfs
+    python gocharting_fut_capture.py --regime trend --auto-launch-chrome
+    python gocharting_fut_capture.py --date 2026-12-24 --auto-launch-chrome --rebuild-pdfs
 """
 
 import argparse
+import json
+import os
 import re
+import socket
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -38,6 +42,10 @@ BASE_DIR = Path(__file__).resolve().parent
 REPORTS_DIR = BASE_DIR / "reports_pdf"
 FUT_OUT_DIR = BASE_DIR / "fut_charts"
 FUT_OUT_DIR.mkdir(parents=True, exist_ok=True)
+MISSING_FUT_JSON = BASE_DIR / "missing_futures_dates.json"
+
+CHROME_EXE = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+CHROME_PROFILE_DIR = str(BASE_DIR / ".chrome_gocharting_profile")
 
 DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
@@ -64,7 +72,6 @@ REGIME_FOLDERS["all"] = (
 
 XPATHS = {
     "trading_widget_btn": '//*[@id="trading-widget-btn"]',
-    "right_rail_expand_svg": '//*[local-name()="g" and @transform="translate(0.5, 0.5)" and ./*[local-name()="path" and @d="M6 10.5 l-2 4 2 4"]]',
     "expired_fno_tab": '//*[@id="expiredfno-icontab"]',
     "spot_search_input": '//input[@placeholder="Search Underlying"]',
     "search_result_nifty50": '//*[@id="left-panel-content"]//*[@id="search-results"]/div/div[1]/div/div[1]',
@@ -80,7 +87,19 @@ MONTH_ABBR = [
 ]
 
 
+def get_output_path(date_str: str) -> Path:
+    return FUT_OUT_DIR / f"{date_str}_NIFTY_FUT_1m.png"
+
+
+def has_valid_futures_png(date_str: str) -> bool:
+    p = get_output_path(date_str)
+    return p.exists() and p.stat().st_size > 20_000
+
+
 def collect_dates_for_regime(regime: str) -> List[str]:
+    if regime == "missing":
+        all_dates = collect_dates_for_regime("all")
+        return [d for d in all_dates if not has_valid_futures_png(d)]
     folders = REGIME_FOLDERS[regime]
     dates = set()
     for folder in folders:
@@ -93,8 +112,86 @@ def collect_dates_for_regime(regime: str) -> List[str]:
     return sorted(dates)
 
 
-def get_output_path(date_str: str) -> Path:
-    return FUT_OUT_DIR / f"{date_str}_NIFTY_FUT_1m.png"
+def sync_missing_futures_tracker() -> List[str]:
+    """Scans all generated PDFs and writes missing_futures_dates.json."""
+    missing = collect_dates_for_regime("missing")
+    payload = {
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "missing_count": len(missing),
+        "missing_dates": missing,
+    }
+    try:
+        with open(MISSING_FUT_JSON, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+    except Exception:
+        pass
+    return missing
+
+
+def _is_port_open(host: str, port: int, timeout: float = 1.0) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_chrome_running(port: int = 9222, auto_launch: bool = False) -> bool:
+    """
+    Ensures Chrome is listening on `port`.
+    Returns True if THIS script launched Chrome (so we know whether to close it cleanly at the end).
+    """
+    if _is_port_open("127.0.0.1", port):
+        print(f"[Chrome] Found existing Chrome debug session on port {port}.", flush=True)
+        return False
+
+    if not auto_launch:
+        raise RuntimeError(
+            f"Chrome is not listening on port {port}. "
+            f"Either run `open_chrome_gocharting.bat` first or pass `--auto-launch-chrome`."
+        )
+
+    if not os.path.isfile(CHROME_EXE):
+        raise RuntimeError(f"Chrome executable not found at: {CHROME_EXE}")
+
+    print(f"[Chrome] Launching Chrome cleanly on port {port} (no crash-restore bubble)...", flush=True)
+    subprocess.Popen(
+        [
+            CHROME_EXE,
+            f"--remote-debugging-port={port}",
+            f"--user-data-dir={CHROME_PROFILE_DIR}",
+            "--start-maximized",
+            "--hide-crash-restore-bubble",
+            "--disable-session-crashed-bubble",
+            "--no-first-run",
+            "https://gocharting.com/terminal?ticker=NSE:NIFTY",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    for _ in range(30):
+        if _is_port_open("127.0.0.1", port):
+            time.sleep(3.0)
+            return True
+        time.sleep(1.0)
+    raise RuntimeError(f"Timed out waiting for Chrome remote debugging port {port}.")
+
+
+def graceful_close_chrome(driver):
+    """
+    Closes Chrome cleanly via Chrome DevTools Protocol (`Browser.close`) so Chrome
+    saves `exit_type: Normal` and NEVER shows 'Chrome didn't shut down correctly — Restore?'.
+    """
+    try:
+        print("[Chrome] Closing Chrome cleanly via CDP (Browser.close)...", flush=True)
+        driver.execute_cdp_cmd("Browser.close", {})
+        time.sleep(1.5)
+    except Exception:
+        pass
+    try:
+        driver.quit()
+    except Exception:
+        pass
 
 
 def attach_to_chrome(port: int = 9222):
@@ -132,35 +229,14 @@ def close_go_to_date_modal_if_open(driver):
 
 
 def open_expired_contracts_panel(driver, wait):
+    """Clicks Expired Contracts tab (relies on user having opened the right-side rail once at startup)."""
     close_go_to_date_modal_if_open(driver)
     exp_tabs = driver.find_elements(By.XPATH, XPATHS["expired_fno_tab"])
     if not exp_tabs or not exp_tabs[0].is_displayed():
-        # First try clicking the collapsed right-edge side-panel toggle handle (<g><rect 10x29><path M6 10.5...>)
-        handles = driver.find_elements(By.XPATH, XPATHS["right_rail_expand_svg"])
-        if handles:
-            try:
-                ActionChains(driver).move_to_element(handles[0]).click().perform()
-                print("[UI] Clicked right-side panel expand handle.", flush=True)
-            except Exception:
-                driver.execute_script(
-                    """
-                    const g = arguments[0];
-                    const target = g.closest('button, div, svg') || g;
-                    target.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
-                    """,
-                    handles[0],
-                )
-                print("[UI] Clicked right-side panel expand handle (JS fallback).", flush=True)
-            time.sleep(1.0)
-
-        # Secondary fallback if expired_fno_tab is still hidden
-        exp_tabs = driver.find_elements(By.XPATH, XPATHS["expired_fno_tab"])
-        if not exp_tabs or not exp_tabs[0].is_displayed():
-            tw = driver.find_elements(By.XPATH, XPATHS["trading_widget_btn"])
-            if tw and tw[0].is_displayed():
-                tw[0].click()
-                time.sleep(0.8)
-
+        tw = driver.find_elements(By.XPATH, XPATHS["trading_widget_btn"])
+        if tw and tw[0].is_displayed():
+            tw[0].click()
+            time.sleep(0.8)
     wait.until(EC.element_to_be_clickable((By.XPATH, XPATHS["expired_fno_tab"]))).click()
     time.sleep(1.0)
 
@@ -225,16 +301,9 @@ def load_expired_futures_contract(driver, wait, best_exp: str):
 
 
 def compute_active_futures_ticker(target_date: str, latest_expired: Optional[str]) -> str:
-    """
-    Computes the live active monthly NIFTY Futures ticker (e.g. NIFTY26DECFUT)
-    when target_date is newer than the latest expired Futures contract.
-    """
     dt = datetime.strptime(target_date, "%Y-%m-%d")
     year = dt.year
     month = dt.month
-    # If target_date is in the same month as latest_expired (meaning that month's contract
-    # already expired earlier in the month, e.g. 2026-11-27 after 2026-11-23 expiry),
-    # then the active front-month contract is NEXT month (e.g. DEC 2026)!
     if latest_expired:
         exp_dt = datetime.strptime(latest_expired, "%Y-%m-%d")
         if (dt.year, dt.month) == (exp_dt.year, exp_dt.month) and dt > exp_dt:
@@ -263,7 +332,6 @@ def _set_num_input(modal, name: str, val_str: str):
 
 
 def drag_chart_horizontal(driver, start_x: int = 160, start_y: int = 648, dx: int = 410, steps: int = 14):
-    """Smoothly left-click-and-drags horizontally on the chart canvas from (start_x, start_y) by dx."""
     if dx == 0:
         return
     actions = ActionChains(driver)
@@ -287,7 +355,7 @@ def go_to_exact_date(
     hour12: str = "09",
     minute: str = "20",
     am_pm: str = "am",
-    wait_sec: int = 15,
+    wait_sec: int = 30,
 ):
     dt = datetime.strptime(target_date, "%Y-%m-%d")
 
@@ -313,99 +381,175 @@ def go_to_exact_date(
     time.sleep(wait_sec)
 
 
+def rebuild_pdfs_for_dates(dates_to_rebuild: List[str], push_github: bool = True):
+    """Re-renders ONLY the specified dates' 7-page PDFs (embedding new Futures charts) & pushes to GitHub."""
+    if not dates_to_rebuild:
+        return
+    print("\n" + "=" * 65, flush=True)
+    print(f"[PDF Rebuild] Rebuilding 7-page PDFs for {len(dates_to_rebuild)} newly captured date(s)...", flush=True)
+    from batch_pdf_generator import build_all_tasks, render_single_day_pdf_task
+    from git_sync import sync_pending_to_github
+
+    tasks, summary_df = build_all_tasks(start_date="2025-08-29")
+    date_set = set(dates_to_rebuild)
+    matching = [t for t in tasks if t["target_date"] in date_set]
+
+    updated_files = []
+    ok_count = 0
+    for idx, t in enumerate(matching, 1):
+        ok, d_str, info = render_single_day_pdf_task(t)
+        if ok:
+            ok_count += 1
+            updated_files.append(t["pdf_path"])
+            print(f"  [{idx}/{len(matching)}] Rebuilt 7-page PDF: {t['folder_rel']}/{t['pdf_filename']}", flush=True)
+        else:
+            print(f"  [{idx}/{len(matching)}] FAILED {d_str}: {info}", flush=True)
+
+    if push_github and updated_files:
+        d_preview = ", ".join(sorted(date_set)[:5])
+        if len(date_set) > 5:
+            d_preview += f" (+{len(date_set) - 5} more)"
+        res = sync_pending_to_github(
+            new_files=updated_files,
+            commit_message=f"Added Nifty Futures charts to {ok_count} 7-page PDF(s): {d_preview}",
+            push_remote=True,
+        )
+        print(f"[GitHub Sync] {res.get('message')} (synced: {res.get('synced_count')}, queued: {res.get('queued_count')})", flush=True)
+    print("=" * 65, flush=True)
+
+
 def capture_dates(
     dates: List[str],
     port: int = 9222,
-    wait_sec: int = 15,
+    wait_sec: int = 30,
     drag_x: int = 160,
     drag_y: int = 648,
     drag_dx: int = 410,
-    post_drag_wait: int = 5,
+    post_drag_wait: int = 10,
     force: bool = False,
-):
+    auto_launch_chrome: bool = False,
+    ask_confirm: bool = True,
+    rebuild_pdfs: bool = False,
+) -> List[str]:
     if not dates:
         print("No dates to capture.")
-        return
+        sync_missing_futures_tracker()
+        return []
 
-    pending = [
-        d for d in sorted(dates)
-        if force or not (get_output_path(d).exists() and get_output_path(d).stat().st_size > 20_000)
-    ]
+    pending = [d for d in sorted(dates) if force or not has_valid_futures_png(d)]
     skipped = len(dates) - len(pending)
     print(f"Total dates: {len(dates)} | Already captured (skipped): {skipped} | To capture: {len(pending)}", flush=True)
     if not pending:
         print("All requested dates are already captured!")
-        return
+        sync_missing_futures_tracker()
+        return []
+
+    launched_by_us = ensure_chrome_running(port=port, auto_launch=auto_launch_chrome)
+
+    if ask_confirm:
+        print("\n" + "=" * 68, flush=True)
+        print(f"READY TO CAPTURE {len(pending)} FUTURES CHART(S):", flush=True)
+        preview = ", ".join(pending[:10]) + (f" ... (+{len(pending)-10} more)" if len(pending) > 10 else "")
+        print(f"  Dates: {preview}", flush=True)
+        print("-" * 68, flush=True)
+        print("  1. Switch to Chrome & confirm GoCharting Pro is logged in (Invert Scale OFF).", flush=True)
+        print("  2. Click the right-side panel button so 'Expired Contracts' icon is visible.", flush=True)
+        print("  3. Come back here and type 'y' to start capturing automatically!", flush=True)
+        print("=" * 68, flush=True)
+        while True:
+            ans = input("Ready to start? [y/n]: ").strip().lower()
+            if ans in ("y", "yes"):
+                break
+            if ans in ("n", "no"):
+                print("Cancelled by user.")
+                if launched_by_us:
+                    try:
+                        drv, _ = attach_to_chrome(port=port)
+                        graceful_close_chrome(drv)
+                    except Exception:
+                        pass
+                return []
+            print("Please enter 'y' or 'n'.")
 
     driver, wait = attach_to_chrome(port=port)
-
-    # Fetch available expired Futures expiries once up front
-    open_expired_contracts_panel(driver, wait)
-    select_nifty_spot_in_expired_panel(driver, wait)
-    available_expiries = switch_to_futures_and_list_expiries(driver, wait)
-    latest_expired = available_expiries[0] if available_expiries else None
-
-    last_loaded_key = None
-    succeeded = 0
+    succeeded_dates = []
     failed = []
     t0 = time.time()
 
-    for idx, d_str in enumerate(pending, 1):
-        out_png = get_output_path(d_str)
-        print(f"\n[{idx}/{len(pending)}] Capturing {d_str} -> {out_png.name}", flush=True)
+    try:
+        open_expired_contracts_panel(driver, wait)
+        select_nifty_spot_in_expired_panel(driver, wait)
+        available_expiries = switch_to_futures_and_list_expiries(driver, wait)
+        latest_expired = available_expiries[0] if available_expiries else None
 
-        ok = False
-        for attempt in (1, 2):
-            try:
-                close_go_to_date_modal_if_open(driver)
-                best_exp = pick_best_futures_expiry(d_str, available_expiries)
+        last_loaded_key = None
 
-                if best_exp is not None:
-                    contract_key = f"EXP:{best_exp}"
-                    if contract_key != last_loaded_key:
-                        sel_els = driver.find_elements(By.XPATH, XPATHS["expiry_select"])
-                        if not sel_els or not sel_els[0].is_displayed():
-                            open_expired_contracts_panel(driver, wait)
-                            select_nifty_spot_in_expired_panel(driver, wait)
-                            available_expiries = switch_to_futures_and_list_expiries(driver, wait)
-                        load_expired_futures_contract(driver, wait, best_exp)
-                        last_loaded_key = contract_key
-                else:
-                    live_ticker = compute_active_futures_ticker(d_str, latest_expired)
-                    contract_key = f"LIVE:{live_ticker}"
-                    if contract_key != last_loaded_key:
-                        load_active_futures_contract(driver, live_ticker)
-                        last_loaded_key = contract_key
+        for idx, d_str in enumerate(pending, 1):
+            out_png = get_output_path(d_str)
+            print(f"\n[{idx}/{len(pending)}] Capturing {d_str} -> {out_png.name}", flush=True)
 
-                collapse_expired_panel_if_open(driver)
-                go_to_exact_date(driver, wait, d_str, hour12="09", minute="20", am_pm="am", wait_sec=wait_sec)
+            ok = False
+            for attempt in (1, 2):
+                try:
+                    close_go_to_date_modal_if_open(driver)
+                    best_exp = pick_best_futures_expiry(d_str, available_expiries)
 
-                if drag_dx != 0:
-                    print(f"  [Drag] ({drag_x}, {drag_y}) -> ({drag_x + drag_dx}, {drag_y}) [dx={drag_dx:+d}px], waiting {post_drag_wait}s...", flush=True)
-                    drag_chart_horizontal(driver, start_x=drag_x, start_y=drag_y, dx=drag_dx)
-                    time.sleep(post_drag_wait)
+                    if best_exp is not None:
+                        contract_key = f"EXP:{best_exp}"
+                        if contract_key != last_loaded_key:
+                            sel_els = driver.find_elements(By.XPATH, XPATHS["expiry_select"])
+                            if not sel_els or not sel_els[0].is_displayed():
+                                open_expired_contracts_panel(driver, wait)
+                                select_nifty_spot_in_expired_panel(driver, wait)
+                                available_expiries = switch_to_futures_and_list_expiries(driver, wait)
+                            load_expired_futures_contract(driver, wait, best_exp)
+                            last_loaded_key = contract_key
+                    else:
+                        live_ticker = compute_active_futures_ticker(d_str, latest_expired)
+                        contract_key = f"LIVE:{live_ticker}"
+                        if contract_key != last_loaded_key:
+                            load_active_futures_contract(driver, live_ticker)
+                            last_loaded_key = contract_key
 
-                driver.save_screenshot(str(out_png))
-                kb = out_png.stat().st_size / 1024
-                print(f"  [Saved] {out_png.name} ({kb:.1f} KB)", flush=True)
-                ok = True
-                succeeded += 1
-                break
-            except Exception as e:
-                print(f"  [WARN] Attempt {attempt} failed for {d_str}: {e}", flush=True)
-                last_loaded_key = None  # Force clean reload on retry
-                time.sleep(2.0)
+                    collapse_expired_panel_if_open(driver)
+                    go_to_exact_date(driver, wait, d_str, hour12="09", minute="20", am_pm="am", wait_sec=wait_sec)
 
-        if not ok:
-            failed.append(d_str)
+                    if drag_dx != 0:
+                        print(f"  [Drag] ({drag_x}, {drag_y}) -> ({drag_x + drag_dx}, {drag_y}) [dx={drag_dx:+d}px], waiting {post_drag_wait}s...", flush=True)
+                        drag_chart_horizontal(driver, start_x=drag_x, start_y=drag_y, dx=drag_dx)
+                        time.sleep(post_drag_wait)
+
+                    driver.save_screenshot(str(out_png))
+                    kb = out_png.stat().st_size / 1024
+                    print(f"  [Saved] {out_png.name} ({kb:.1f} KB)", flush=True)
+                    ok = True
+                    succeeded_dates.append(d_str)
+                    break
+                except Exception as e:
+                    print(f"  [WARN] Attempt {attempt} failed for {d_str}: {e}", flush=True)
+                    last_loaded_key = None
+                    time.sleep(2.0)
+
+            if not ok:
+                failed.append(d_str)
+    finally:
+        if launched_by_us:
+            graceful_close_chrome(driver)
 
     elapsed = (time.time() - t0) / 60.0
     print("\n" + "=" * 65, flush=True)
-    print(f"DONE in {elapsed:.1f} min | Succeeded: {succeeded}/{len(pending)} | Failed: {len(failed)}", flush=True)
+    print(f"DONE in {elapsed:.1f} min | Succeeded: {len(succeeded_dates)}/{len(pending)} | Failed: {len(failed)}", flush=True)
     if failed:
         print("Failed dates:", ", ".join(failed), flush=True)
     print(f"Saved folder: {FUT_OUT_DIR}", flush=True)
     print("=" * 65, flush=True)
+
+    sync_missing_futures_tracker()
+
+    if rebuild_pdfs and succeeded_dates:
+        rebuild_pdfs_for_dates(succeeded_dates, push_github=True)
+
+    return succeeded_dates
 
 
 def main():
@@ -413,24 +557,37 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument(
         "--regime",
-        choices=list(REGIME_FOLDERS.keys()),
-        help="Which regime folder(s) to capture (e.g., trend, reversals, sideways, mixed, all).",
+        choices=list(REGIME_FOLDERS.keys()) + ["missing"],
+        help="Regime to capture (missing, trend, reversals, sideways, mixed, all).",
     )
     group.add_argument("--date", help="Single date to capture (YYYY-MM-DD).")
+    group.add_argument("--list-missing", action="store_true", help="List all PDF dates missing a Futures chart and exit.")
     parser.add_argument("--port", type=int, default=9222, help="Chrome remote debugging port (default: 9222).")
-    parser.add_argument("--wait", type=int, default=15, help="Seconds to wait after clicking Apply before drag (default: 15).")
+    parser.add_argument("--wait", type=int, default=30, help="Seconds to wait after Apply before drag (default: 30).")
     parser.add_argument("--drag-x", type=int, default=160, help="Horizontal drag start X pixel (default: 160).")
     parser.add_argument("--drag-y", type=int, default=648, help="Horizontal drag start Y pixel (default: 648).")
     parser.add_argument("--drag-dx", type=int, default=410, help="Horizontal drag delta X pixels, 0 to disable (default: +410).")
-    parser.add_argument("--post-drag-wait", type=int, default=5, help="Seconds to wait after drag before screenshot (default: 5).")
+    parser.add_argument("--post-drag-wait", type=int, default=10, help="Seconds to wait after drag before screenshot (default: 10).")
     parser.add_argument("--force", action="store_true", help="Re-capture even if PNG already exists.")
+    parser.add_argument("--auto-launch-chrome", action="store_true", help="Launch Chrome cleanly if port 9222 is not open, and close cleanly via CDP when done.")
+    parser.add_argument("--no-confirm", action="store_true", help="Skip the interactive [y/n] prompt before starting.")
+    parser.add_argument("--rebuild-pdfs", action="store_true", help="Automatically rebuild 7-page PDFs for newly captured dates and push to GitHub.")
     args = parser.parse_args()
 
-    if args.date:
-        dates = [args.date]
-    else:
-        dates = collect_dates_for_regime(args.regime)
+    if args.list_missing:
+        missing = sync_missing_futures_tracker()
+        print("=" * 65)
+        print(f"PDF DATES MISSING FUTURES CHART: {len(missing)}")
+        if missing:
+            for d in missing:
+                print(f"  - {d}")
+        else:
+            print("  All PDFs currently have a 1-min Nifty Futures chart!")
+        print(f"Tracker file: {MISSING_FUT_JSON}")
+        print("=" * 65)
+        return
 
+    dates = [args.date] if args.date else collect_dates_for_regime(args.regime)
     capture_dates(
         dates,
         port=args.port,
@@ -440,6 +597,9 @@ def main():
         drag_dx=args.drag_dx,
         post_drag_wait=args.post_drag_wait,
         force=args.force,
+        auto_launch_chrome=args.auto_launch_chrome,
+        ask_confirm=not args.no_confirm,
+        rebuild_pdfs=args.rebuild_pdfs,
     )
 
 

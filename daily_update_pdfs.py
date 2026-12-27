@@ -44,7 +44,7 @@ logging.basicConfig(
 logger = logging.getLogger("daily_pdf_updater")
 
 from batch_pdf_generator import build_all_tasks, render_single_day_pdf_task
-from gocharting_fut_capture import capture_dates, get_output_path as get_fut_png_path
+from gocharting_fut_capture import sync_missing_futures_tracker
 from git_sync import sync_pending_to_github
 
 CHROME_EXE = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
@@ -249,11 +249,9 @@ def run_daily_incremental_update(start_date: str = "2025-08-29"):
     for reason, t in to_render:
         logger.info(f"  -> [{reason}] {t['target_date']} | {t['folder_rel']}/{t['pdf_filename']} (Prev: {t['prev_date']} | Next: {t['next_date']})")
 
-    # 4b. Automatically capture missing GoCharting Pro 1-min Futures screenshots before rendering PDFs
-    if "--skip-fut-capture" not in sys.argv:
-        ensure_futures_screenshots([t["target_date"] for _, t in to_render])
-    else:
-        logger.info("[Futures Capture] Skipped (--skip-fut-capture flag passed).")
+    # 4b. Unattended daily run: do NOT open Chrome/GoCharting automatically.
+    # Instead, generate the 7-page PDF cleanly (with Page 2 placeholder if Futures PNG is missing)
+    # and record missing Futures dates in missing_futures_dates.json for manual-assist batch capture.
 
     ok_count = 0
     fail_list = []
@@ -272,9 +270,16 @@ def run_daily_incremental_update(start_date: str = "2025-08-29"):
             fail_list.append((d_str, info))
             logger.error(f"  [FAILED] {d_str}: {info}")
 
-    # 5. Save updated master classification index
+    # 5. Save updated master classification index & missing Futures tracker
     summary_df.to_csv(INDEX_CSV_PATH, index=False)
     updated_files.append(INDEX_CSV_PATH)
+    missing_fut = sync_missing_futures_tracker()
+    if missing_fut:
+        logger.info(
+            f"[Futures Tracker] {len(missing_fut)} PDF(s) awaiting Futures chart: {', '.join(missing_fut[:10])}"
+            + (f" (+{len(missing_fut) - 10} more)" if len(missing_fut) > 10 else "")
+        )
+        logger.info("  -> Run `nifty_control_center.bat` Option [2] when at your system to capture & embed them!")
 
     # 6. Auto-commit & push newly generated/refreshed PDFs to GitHub
     dates_str = ", ".join(t["target_date"] for _, t in to_render[:5])

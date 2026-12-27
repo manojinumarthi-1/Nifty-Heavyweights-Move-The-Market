@@ -110,9 +110,10 @@ All PDFs in `reports_pdf/` are organized by market regime and numbered chronolog
   * **Live Market (`< 15:50`)**: Strictly reads `SQLite WAL` (`stocks_sqlite` & `nifty_BN_sensex_sqlite`) with 60-second auto-polling and pre-market auto-recovery.
   * **Backtesting (`Past Dates` / `>= 15:50`)**: Automatically switches to `DuckDB` (`stocks_db` & `nifty_BN_sensex_db`) with an interactive minute-by-minute time slider.
   * **Keyboard Shortcuts**: `1/C` Combined Chart | `2/G` Side-by-Side Stocks Grid | `3/T` Breakdown Table | `Z` Zoom Stock | `←/→` Cycle Stocks in Zoom.
-* **Daily Incremental PDF Update + Auto GitHub Push**:
+* **Daily Incremental 7-Page PDF Update + Auto Futures Capture + Auto GitHub Push**:
   * Run `run_daily_pdf_update.bat` after market close (`>= 15:55 IST`).
-  * Automatically syncs new 1-minute Zerodha candles, generates only new day PDFs + refreshes the previous day's `Next Working Day` chart, and pushes all newly added/updated files to this GitHub repository automatically via `git_sync.py`.
+  * Automatically: (1) syncs new 1-minute Zerodha candles, (2) auto-launches Chrome with your saved GoCharting Pro profile to capture any missing 1-min Nifty Futures chart (`fut_charts/YYYY-MM-DD_NIFTY_FUT_1m.png`) and closes Chrome cleanly when done, (3) generates only new 7-page PDFs + refreshes the previous day's `Next Working Day` chart, and (4) pushes all newly added/updated files to this GitHub repository automatically via `git_sync.py`.
+  * Pass `--skip-fut-capture` to `python daily_update_pdfs.py --skip-fut-capture` if you ever want to skip GoCharting capture.
   * Run `push_to_github.bat` anytime to manually flush any pending files queued in `pending_git_uploads.json`.
 
 ---

@@ -18,7 +18,9 @@ import os
 import sys
 import gc
 import time
+import socket
 import logging
+import subprocess
 from datetime import datetime, timedelta
 import pandas as pd
 
@@ -42,7 +44,95 @@ logging.basicConfig(
 logger = logging.getLogger("daily_pdf_updater")
 
 from batch_pdf_generator import build_all_tasks, render_single_day_pdf_task
+from gocharting_fut_capture import capture_dates, get_output_path as get_fut_png_path
 from git_sync import sync_pending_to_github
+
+CHROME_EXE = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+CHROME_PROFILE_DIR = os.path.join(BASE_DIR, ".chrome_gocharting_profile")
+CHROME_DEBUG_PORT = 9222
+
+
+def _is_port_open(host: str, port: int, timeout: float = 1.0) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_futures_screenshots(target_dates: list, port: int = CHROME_DEBUG_PORT) -> None:
+    """
+    Automatically captures missing 1-min Nifty Futures screenshots from GoCharting Pro
+    for any dates in `target_dates` that do not yet have a valid PNG in `fut_charts/`.
+    Auto-launches Chrome (port 9222, saved profile) if not already open, and closes it
+    cleanly afterward ONLY if this script launched it.
+    """
+    missing = [
+        d for d in sorted(set(target_dates))
+        if not (get_fut_png_path(d).exists() and get_fut_png_path(d).stat().st_size > 20_000)
+    ]
+    if not missing:
+        logger.info("[Futures Capture] All target dates already have Futures PNGs in fut_charts/.")
+        return
+
+    logger.info(f"[Futures Capture] {len(missing)} date(s) missing Futures PNG: {', '.join(missing)}")
+
+    launched_proc = None
+    try:
+        if not _is_port_open("127.0.0.1", port):
+            if not os.path.isfile(CHROME_EXE):
+                logger.error(f"[Futures Capture] Chrome not found at {CHROME_EXE}; skipping auto-capture.")
+                return
+            logger.info(f"[Futures Capture] Launching Chrome (port {port}) with saved GoCharting Pro profile...")
+            launched_proc = subprocess.Popen(
+                [
+                    CHROME_EXE,
+                    f"--remote-debugging-port={port}",
+                    f"--user-data-dir={CHROME_PROFILE_DIR}",
+                    "--start-maximized",
+                    "https://gocharting.com/terminal?ticker=NSE:NIFTY",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            # Wait up to 25s for Chrome remote debugging port to become ready
+            port_ready = False
+            for _ in range(25):
+                if _is_port_open("127.0.0.1", port):
+                    port_ready = True
+                    break
+                time.sleep(1.0)
+            if not port_ready:
+                logger.error(f"[Futures Capture] Chrome port {port} did not open in time; skipping.")
+                return
+            logger.info("[Futures Capture] Chrome port ready — waiting 12s for GoCharting Pro to finish loading...")
+            time.sleep(12.0)
+        else:
+            logger.info(f"[Futures Capture] Reusing already-open Chrome window on port {port}.")
+
+        capture_dates(
+            missing,
+            port=port,
+            wait_sec=30,
+            drag_x=160,
+            drag_y=648,
+            drag_dx=410,
+            post_drag_wait=10,
+            force=False,
+        )
+    except Exception as e:
+        logger.error(f"[Futures Capture] Auto-capture failed (PDF will still be generated): {e}")
+    finally:
+        if launched_proc is not None:
+            try:
+                logger.info("[Futures Capture] Closing auto-launched Chrome window...")
+                launched_proc.terminate()
+                launched_proc.wait(timeout=8)
+            except Exception:
+                try:
+                    launched_proc.kill()
+                except Exception:
+                    pass
 
 
 def sync_zerodha_1min_csv() -> bool:
@@ -158,6 +248,12 @@ def run_daily_incremental_update(start_date: str = "2025-08-29"):
     logger.info(f"Found {len(to_render)} PDF(s) to generate/refresh out of {len(tasks)} total days:")
     for reason, t in to_render:
         logger.info(f"  -> [{reason}] {t['target_date']} | {t['folder_rel']}/{t['pdf_filename']} (Prev: {t['prev_date']} | Next: {t['next_date']})")
+
+    # 4b. Automatically capture missing GoCharting Pro 1-min Futures screenshots before rendering PDFs
+    if "--skip-fut-capture" not in sys.argv:
+        ensure_futures_screenshots([t["target_date"] for _, t in to_render])
+    else:
+        logger.info("[Futures Capture] Skipped (--skip-fut-capture flag passed).")
 
     ok_count = 0
     fail_list = []

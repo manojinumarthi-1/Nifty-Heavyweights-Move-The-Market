@@ -456,6 +456,13 @@ def capture_dates(
         print("  2. Click the right-side panel button so 'Expired Contracts' icon is visible.", flush=True)
         print("  3. Come back here and type 'y' to start capturing automatically!", flush=True)
         print("=" * 68, flush=True)
+        # Play a short pleasant chime so you hear when it's waiting for [y/n]
+        try:
+            import winsound
+            winsound.Beep(880, 180)
+            winsound.Beep(1175, 220)
+        except Exception:
+            print("\a", end="", flush=True)
         while True:
             ans = input("Ready to start? [y/n]: ").strip().lower()
             if ans in ("y", "yes"):
